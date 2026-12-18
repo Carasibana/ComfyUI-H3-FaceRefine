@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 
 import numpy as np
@@ -2481,6 +2482,24 @@ def _renoised_inpaint(model):
     return m, "held frames re-noised to the sigma the sampler is on"
 
 
+# The BaseModel method that turns the sampler's mask into model conds. The name depends
+# on the ComfyUI version; newest first.
+_MASK_CONDS_HOOKS = ("denoise_mask_conds", "_denoise_mask_conds")
+
+
+def _mask_conds_hook(base):
+    return next((n for n in _MASK_CONDS_HOOKS if hasattr(base, n)), None)
+
+
+def _reads_denoise_mask(base) -> bool:
+    """Whether the diffusion model takes the video mask itself, beyond the sampler's blend."""
+    fwd = getattr(getattr(base, "diffusion_model", None), "forward", None)
+    try:
+        return "denoise_mask" in inspect.signature(fwd).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _mask_via_sampler_only(model):
     """Return a clone that keeps this node's per-frame video mask out of the model.
 
@@ -2498,18 +2517,40 @@ def _mask_via_sampler_only(model):
     """
     m = model.clone()
     base = getattr(m, "model", None)
-    if base is None or not hasattr(base, "_denoise_mask_conds"):
+    hook = _mask_conds_hook(base)
+    if hook is None:
         return m, "this model reads no denoise mask; nothing to keep out of it"
 
-    orig_conds = base._denoise_mask_conds
+    orig_conds = getattr(base, hook)
 
     def _audio_only_conds(denoise_mask, latent_shapes):
         out = dict(orig_conds(denoise_mask, latent_shapes))
         out.pop("denoise_mask", None)          # video: withheld
         return out                             # audio: passed through untouched
 
-    m.add_object_patch("_denoise_mask_conds", _audio_only_conds)
+    m.add_object_patch(hook, _audio_only_conds)
     return m, "video mask applied by the sampler only; the audio lock reaches the model intact"
+
+
+def _per_frame_mask_model(model):
+    """Both changes a per-frame mask needs, or neither.
+
+    Either one alone leaves H3 predicting at a timestep the latent does not sit at, so
+    when ComfyUI offers no place to make one of them the model is returned untouched and
+    ComfyUI's own mask handling applies. A model that never reads the mask has no
+    timestep to withhold and only needs the re-noise.
+    """
+    base = getattr(model, "model", None)
+    if _reads_denoise_mask(base) and (
+            _mask_conds_hook(base) is None or not hasattr(base, "scale_latent_inpaint")):
+        return model.clone(), (
+            "!! this ComfyUI version handles H3 denoise masks in a way this node does not "
+            "recognise, so the model was left unpatched and ComfyUI's own mask handling is "
+            "used. Results may differ from earlier renders. Check for an update to "
+            "ComfyUI-H3-FaceRefine.")
+    patched, note = _mask_via_sampler_only(model)
+    patched, renote = _renoised_inpaint(patched)
+    return patched, note + "\n" + renote
 
 
 class H3PerFrameDenoise:
@@ -2599,9 +2640,7 @@ class H3PerFrameDenoise:
     def run(self, model, av_latent, transform, denoise_multiplier_small_face, denoise_multiplier_large_face,
             face_px_small, face_px_large, gamma, smooth_frames,
             scale_mode="absolute_px"):
-        patched, patch_note = _mask_via_sampler_only(model)
-        patched, _renote = _renoised_inpaint(patched)
-        patch_note += "\n" + _renote
+        patched, patch_note = _per_frame_mask_model(model)
 
         import torch.nn.functional as F
 

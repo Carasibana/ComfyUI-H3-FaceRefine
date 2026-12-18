@@ -37,6 +37,21 @@ or the refined face boils.
 
 ---
 
+## What's new in 1.1.3
+
+**Fixes [H3 Per-Frame Denoise](#h3-per-frame-denoise) on ComfyUI 0.48.0 and newer.** A ComfyUI
+update renamed a function this node relies on, so only half of its change to the model was being
+applied. That left streaks and noise on refined faces wherever the multiplier was below 1.0. Both
+the old and new ComfyUI versions now work. Anything refined on ComfyUI 0.48.0 or newer with an
+earlier version of this pack is worth rendering again.
+
+**The node says so if this happens again.** If a future ComfyUI version changes the same code, the
+model is left unpatched and the report shows a `!!` warning.
+
+Nothing needs rewiring, and saved workflows load unchanged.
+
+---
+
 ## What's new in 1.1.2
 
 **[H3 Face Track + Crop](#h3-face-track--crop) no longer jumps to another person when it loses the
