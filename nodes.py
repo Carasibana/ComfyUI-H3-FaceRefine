@@ -499,6 +499,28 @@ def _track_back(all_boxes, lock, box_i, stop):
     return out
 
 
+def _find_reference(emb, images, all_boxes, a, b, ref_emb, max_samples=48):
+    """Where the referenced person is clearest in frames a..b: (frame, box index, score).
+
+    None when no sampled face can be embedded. Unthresholded, like the lock-on itself:
+    it answers "which of these faces", and absent_shots answers "any of them at all".
+    """
+    frames = [i for i in range(a, b) if all_boxes[i]]
+    best = None
+    for i in frames[::max(1, len(frames) // max_samples)]:
+        cands = emb.embed(images[i:i + 1], all_boxes[i])
+        k, score = emb.best_match(cands, ref_emb)
+        if k is None or (best is not None and score <= best[2]):
+            continue
+        # insightface returns its own boxes, so take the tracker's box nearest to it.
+        q = cands[k][0]
+        j = min(range(len(all_boxes[i])), key=lambda n: abs(
+            all_boxes[i][n][0] + all_boxes[i][n][2] - q[0] - q[2]) + abs(
+            all_boxes[i][n][1] + all_boxes[i][n][3] - q[1] - q[3]))
+        best = (i, j, score)
+    return best
+
+
 def _shot_anchors(emb, images, all_boxes, segs, forced, n, threshold):
     """One anchor per picked shot, and the shots that hold a different person.
 
@@ -1573,6 +1595,22 @@ class H3FaceTrackCrop:
                     _a = max((a for a, b in segs if a <= index_lock < b), default=0)
                     backfill = _track_back(all_boxes, index_lock, _bi, _a)
 
+        # A supplied reference names a person, so lock on where that person IS in each
+        # shot. Waiting for the first frame with a face would hand them whoever walks
+        # in first: a lone face is never compared with the reference.
+        anchors, anchor_scores = {}, []
+        if (identity_reference is not None and ref_emb is not None
+                and not ref_failed and not forced):
+            lock_of, backfill = [0] * B, {}
+            for _a, _b in segs:
+                found = _find_reference(embedder, images, all_boxes, _a, _b, ref_emb)
+                _lf = found[0] if found else _a
+                lock_of[_a:_b] = [_lf] * (_b - _a)
+                if found:
+                    anchors[_lf] = found[1]
+                    backfill.update(_track_back(all_boxes, _lf, found[1], _a))
+                    anchor_scores.append(found[2])
+
         for i in range(B):
             _mm.throw_exception_if_processing_interrupted()
             if i in seg_starts:
@@ -1593,7 +1631,9 @@ class H3FaceTrackCrop:
                 continue
 
             b = None
-            if i in forced and 0 <= forced[i] < len(boxes):
+            if i in anchors:
+                b = boxes[anchors[i]]
+            elif i in forced and 0 <= forced[i] < len(boxes):
                 # Chosen upstream for this shot; take it verbatim.
                 b = boxes[forced[i]]
                 n_cont += 1
@@ -2011,7 +2051,7 @@ class H3FaceTrackCrop:
         # stated rather than left to look like detection failures.
         # With a face_pick every shot locks on its own frame, so nothing is held back
         # clip-wide waiting for select_index and there is no such stretch to report.
-        prelock = 0 if forced else sum(1 for i in range(lock_frame) if all_boxes[i])
+        prelock = 0 if forced or anchors else sum(1 for i in range(lock_frame) if all_boxes[i])
         idxwarn = ""
         if requested_index > 0 and not ranking_picks and not forced:
             idxwarn += (
@@ -2085,6 +2125,11 @@ class H3FaceTrackCrop:
             lockdesc = f"locked on per shot at {_shown} of {B}"
             if identity_reference is not None:
                 lockdesc += "; the reference anchors tracking only"
+        elif anchors:
+            _at = ", ".join(str(v) for v in sorted(anchors)[:6]) + (
+                " ..." if len(anchors) > 6 else "")
+            lockdesc = (f"locked on the referenced face at {_at} of {B}, "
+                        f"score {min(anchor_scores):.3f}")
         else:
             lockdesc = f"locked on at frame {lock_frame} of {B}"
 
